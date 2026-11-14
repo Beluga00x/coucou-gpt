@@ -39,6 +39,24 @@ const $ = (cls) => view.el.querySelector(cls);
 const chips = () => view.el.find(".picker-chip").map((c) => c.textContent);
 const models = () => view.el.find(".picker-model").map((m) => m.textContent);
 
+test("ChatGPT stays text-only even when an answer contains a mail-plan fence", async () => {
+  State.settings.chatProvider = "chatgpt";
+  State.chatHistory = [{ id: 501, role: "assistant", content: 'Example:\n```coucou-mail\n{"actions":[]}\n```' }];
+  view.sync();
+  await flush();
+  assert.equal(view.el.find(".mail-plan").length, 0);
+  assert.deepEqual(sent("mail_plan_show"), []);
+  assert.match($(".reply").textContent, /actions/);
+});
+
+test("ordinary providers retain upstream mail-plan cards", async () => {
+  State.chatHistory = [{ id: 502, role: "assistant", content: 'Example:\n```coucou-mail\n{"actions":[]}\n```' }];
+  view.sync();
+  await flush();
+  assert.equal(view.el.find(".mail-plan").length, 1);
+  assert.equal(sent("mail_plan_show").length, 1);
+});
+
 test("the model button shows the active provider's model", () => {
   assert.equal($(".model-name").textContent, "claude-opus-5");
   State.settings = { ...State.settings, chatProvider: "google" };
@@ -65,17 +83,30 @@ test("ChatGPT account checks status without asking for API keys or models", asyn
 
 test("a provider without a key is never asked for its models", async () => {
   answers.secret_present = false;
+  answers.claude_ready = false;
   $(".model-btn").fire("click");
   await flush();
   assert.ok($(".chat-body").classList.contains("picking"));
   assert.deepEqual(chips(), ["Anthropic", "Google", "OpenAI", "OpenRouter", "ChatGPT account"]);
-  assert.deepEqual(sent("secret_present"), [{ key: "anthropic-api-key" }]);
+  assert.equal(sent("claude_ready").length, 1);
   assert.deepEqual(sent("chat_models"), []);
   assert.match($(".picker-status").textContent, /No API key/);
 });
 
+test("without a key, Claude Code standing in still lists Claude's models", async () => {
+  answers.secret_present = false;
+  answers.claude_ready = true;
+  answers.chat_models = [{ id: "claude-opus-5", label: "Claude Opus 5" }];
+  $(".model-btn").fire("click");
+  await flush();
+  assert.deepEqual(sent("secret_present"), []);
+  assert.deepEqual(sent("chat_models"), [{ provider: "anthropic" }]);
+  assert.deepEqual(models(), ["Claude Opus 5"]);
+});
+
 test("with a key, the models are listed and picking one saves it", async () => {
   answers.secret_present = true;
+  answers.claude_ready = true;
   answers.chat_models = [
     { id: "claude-opus-5", label: "Claude Opus 5" },
     { id: "claude-sonnet-5", label: "Claude Sonnet 5" },
@@ -135,4 +166,35 @@ test("a local answer streams into one reply, then the finished text replaces it"
   assert.equal(view.el.find(".reply")[0].textContent, "Hello there!");
   assert.deepEqual(State.chatHistory.map((m) => m.role), ["user", "assistant"]);
   assert.ok(!$(".model-btn").disabled);
+});
+
+test("once the answer is in, the field takes the focus back, enabled", async () => {
+  let finish;
+  answers.chat_send = () => new Promise((resolve) => (finish = resolve));
+  const input = $(".chat-input");
+  const focused = [];
+  input.focus = () => focused.push(input.disabled ? "disabled" : "enabled");
+  input.value = "hello";
+  $(".chat-send-btn").fire("click");
+  await flush();
+  view.sync(); // mid-answer: the field is disabled
+  assert.ok(input.disabled);
+
+  finish({ text: "Hi!" });
+  await flush(); // no sync yet: in the island it runs on the next frame
+  assert.equal(input.disabled, false);
+  assert.deepEqual(focused, ["enabled"]);
+});
+
+test("a failed answer leaves the chat for the note without taking the focus", async () => {
+  answers.chat_send = () => Promise.reject(new Error("no key"));
+  const input = $(".chat-input");
+  const focused = [];
+  input.focus = () => focused.push(true);
+  input.value = "hello";
+  $(".chat-send-btn").fire("click");
+  await flush();
+  await flush();
+  assert.equal(State.view, "note");
+  assert.deepEqual(focused, []);
 });

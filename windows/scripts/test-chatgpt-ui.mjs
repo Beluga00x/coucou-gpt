@@ -48,9 +48,10 @@ try {
     };
   });
   await page.goto(settingsUrl);
+  await page.getByRole('button', { name: 'Chat', exact: true }).click();
   const section = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Chat provider', exact: true }) });
   assert.deepEqual(await section.locator('option').evaluateAll(options => options.map(o => o.value)),
-    ['anthropic', 'google', 'openai', 'openrouter', 'chatgpt', 'ollama', 'lmstudio', 'custom']);
+    ['anthropic', 'google', 'openai', 'openrouter', 'chatgpt', 'ollama', 'lmstudio', 'custom', 'cursor', 'copilot']);
   await section.getByRole('combobox').selectOption('google');
   assert(await page.evaluate(() => window.testCalls.some(c => c.cmd === 'save_settings' && c.args.settings.chatProvider === 'google')));
   await section.getByRole('combobox').selectOption('chatgpt');
@@ -73,6 +74,7 @@ try {
     State.subscribe(() => view.sync());
     view.sync();
   });
+  assert.equal(await page.locator('.mail-toggle').isVisible(), false);
   await page.getByPlaceholder('Ask me anything…').fill('Hello');
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await page.getByText('Fixture reply', { exact: true }).waitFor();

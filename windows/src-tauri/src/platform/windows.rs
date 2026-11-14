@@ -8,25 +8,37 @@ use std::process::Command;
 
 use tauri::{AppHandle, Manager, WebviewWindow};
 
-use ::windows::core::{BOOL, PWSTR};
-use ::windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, HWND, LPARAM, LocalFree, POINT};
+use ::windows::core::{w, BOOL, HSTRING, PCWSTR, PWSTR};
+use ::windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HLOCAL, HWND, LPARAM, LocalFree, POINT, RPC_E_CHANGED_MODE,
+};
 use ::windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use ::windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use ::windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
 use ::windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use ::windows::Win32::System::Ole::RevokeDragDrop;
 use ::windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use ::windows::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_SZ};
 use ::windows::Win32::System::SystemInformation::GetLocalTime;
-use ::windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use ::windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcessToken,
+};
 use ::windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayoutList, MapVirtualKeyExW, ToUnicodeEx, HKL, MAPVK_VK_TO_VSC,
     VK_CONTROL, VK_LBUTTON, VK_MENU, VK_SHIFT,
 };
+use ::windows::Win32::UI::Shell::{
+    ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+};
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetWindow, GetWindowLongPtrW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, GW_OWNER, SW_RESTORE, WS_EX_NOACTIVATE,
+    BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    GWL_EXSTYLE, GW_OWNER, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
 };
 
@@ -112,6 +124,18 @@ pub fn open_url(url: &str) {
         .spawn();
 }
 
+/// Whether an app on this computer registered the URL scheme (`whatsapp`…), so
+/// `open_url` on one of its links reaches that app instead of a "pick an app"
+/// prompt. Every registered scheme carries an empty "URL Protocol" value; a
+/// Microsoft Store app's is written there too, for as long as it is installed.
+pub fn handles_scheme(scheme: &str) -> bool {
+    let key = HSTRING::from(scheme);
+    unsafe {
+        RegGetValueW(HKEY_CLASSES_ROOT, PCWSTR(key.as_ptr()), w!("URL Protocol"), RRF_RT_REG_SZ, None, None, None)
+    }
+    .is_ok()
+}
+
 pub fn reveal_folder(path: &str) {
     let _ = Command::new("explorer").arg(path).spawn();
 }
@@ -133,22 +157,23 @@ pub fn find_on_path(stem: &str) -> Option<PathBuf> {
     None
 }
 
-/// Where the Codex CLI may be, best first: %PATH% (codex.exe or npm's
-/// codex.cmd), then npm's global folder and the Volta / Bun / pnpm ones.
-/// Rust quotes the one fixed argument safely for a `.cmd` (see find_on_path).
-pub fn codex_candidates() -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = find_on_path("codex").into_iter().collect();
+/// Where a CLI such as `codex` or `claude` may be, best first: %PATH% (the
+/// .exe or npm's .cmd), then npm's global folder, the Volta / Bun / pnpm ones
+/// and the native installers' %USERPROFILE%\.local\bin. Rust quotes arguments
+/// safely for a `.cmd` (see find_on_path).
+pub fn cli_candidates(name: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = find_on_path(name).into_iter().collect();
     let var = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
     if let Some(appdata) = var("APPDATA") {
-        out.push(appdata.join("npm").join("codex.cmd"));
+        out.push(appdata.join("npm").join(format!("{name}.cmd")));
     }
     if let Some(local) = var("LOCALAPPDATA") {
-        out.push(local.join("Volta").join("bin").join("codex.exe"));
-        out.push(local.join("pnpm").join("codex.cmd"));
+        out.push(local.join("Volta").join("bin").join(format!("{name}.exe")));
+        out.push(local.join("pnpm").join(format!("{name}.cmd")));
     }
     if let Some(home) = var("USERPROFILE") {
-        out.push(home.join(".bun").join("bin").join("codex.exe"));
-        out.push(home.join(".local").join("bin").join("codex.exe"));
+        out.push(home.join(".bun").join("bin").join(format!("{name}.exe")));
+        out.push(home.join(".local").join("bin").join(format!("{name}.exe")));
     }
     out.retain(|p| p.is_file());
     out
@@ -322,7 +347,7 @@ pub fn make_non_activating(win: &WebviewWindow) {
     let Some(hwnd) = hwnd_of(win) else { return };
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let want = ex | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize;
+        let want = overlay_bits(ex | WS_EX_NOACTIVATE.0 as isize);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
     }
 }
@@ -332,13 +357,38 @@ pub fn set_activating(win: &WebviewWindow, activating: bool) {
     let Some(hwnd) = hwnd_of(win) else { return };
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let want = if activating {
+        let want = overlay_bits(if activating {
             ex & !(WS_EX_NOACTIVATE.0 as isize)
         } else {
             ex | WS_EX_NOACTIVATE.0 as isize
-        };
+        });
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
     }
+}
+
+/// An overlay, not an app: a tool window without WS_EX_APPWINDOW, so no taskbar
+/// (Windows' own, or a replacement like Bloom) and no Alt+Tab lists it.
+fn overlay_bits(ex: isize) -> isize {
+    (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize)
+}
+
+/// Click-through on or off. The windowing layer rebuilds the extended style
+/// from its own flags when it does this, dropping the overlay bits, so they are
+/// put back right after, queued on the UI thread behind that change (the cursor
+/// polls call this from their own threads).
+pub fn set_click_through(win: &WebviewWindow, ignore: bool) {
+    let _ = win.set_ignore_cursor_events(ignore);
+    let w = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        let Some(hwnd) = hwnd_of(&w) else { return };
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let want = overlay_bits(ex);
+            if want != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+            }
+        }
+    });
 }
 
 /// Click-through here is the poll's WS_EX_TRANSPARENT toggle, not a region.
@@ -360,6 +410,12 @@ pub fn pipe_client_pid(handle: RawHandle) -> Option<u32> {
     let mut pid = 0u32;
     unsafe { GetNamedPipeClientProcessId(HANDLE(handle), &mut pid).ok()? };
     (pid != 0).then_some(pid)
+}
+
+/// Whether a program runs (by its executable's name, any case): the Mail pill asks for
+/// OUTLOOK.EXE before it starts PowerShell, so a closed Outlook costs nothing.
+pub fn process_running(exe: &str) -> bool {
+    process_table().values().any(|p| p.exe.eq_ignore_ascii_case(exe))
 }
 
 /// Every process, by ID: its parent and its executable's name.
@@ -433,11 +489,54 @@ pub fn window_owners(ancestors: &[u32]) -> Vec<u32> {
 fn bring_forward(raw: isize) -> bool {
     let hwnd = HWND(raw as *mut _);
     unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
-        // Allowed: the click on the island that asked for this was the last input.
-        SetForegroundWindow(hwnd).as_bool()
+
+        // The island window has WS_EX_NOACTIVATE, so clicks on it do not make Coucou
+        // the active foreground window. Windows blocks SetForegroundWindow unless the
+        // calling thread is attached to the foreground thread or owns foreground rights.
+        let fg_hwnd = GetForegroundWindow();
+        if fg_hwnd == hwnd {
+            return true;
+        }
+
+        let cur_thread = GetCurrentThreadId();
+        let fg_thread = if fg_hwnd.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg_hwnd, None)
+        };
+        let target_thread = GetWindowThreadProcessId(hwnd, None);
+
+        let attached_fg = if fg_thread != 0 && fg_thread != cur_thread {
+            AttachThreadInput(cur_thread, fg_thread, true).as_bool()
+        } else {
+            false
+        };
+
+        let attached_target = if target_thread != 0 && target_thread != cur_thread && target_thread != fg_thread {
+            AttachThreadInput(cur_thread, target_thread, true).as_bool()
+        } else {
+            false
+        };
+
+        let _ = BringWindowToTop(hwnd);
+        let ok = SetForegroundWindow(hwnd).as_bool();
+
+        if attached_target {
+            let _ = AttachThreadInput(cur_thread, target_thread, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_thread, fg_thread, false);
+        }
+
+        ok || GetForegroundWindow() == hwnd
     }
 }
 
@@ -471,14 +570,149 @@ fn focus_app(exe: &str) -> bool {
 
 /// The Claude desktop app: brought forward when it runs (Claude Code's own
 /// `claude.exe` has no window of its own, so it is never the one picked),
-/// started from where its installer puts it otherwise.
+/// started from the Squirrel path or its registered MSIX protocol otherwise.
 pub fn open_claude_desktop() -> bool {
-    if focus_app("claude.exe") {
-        return true;
+    open_claude_with(
+        || focus_app("claude.exe"),
+        || {
+            std::env::var_os("LOCALAPPDATA").is_some_and(|base| {
+                let exe = PathBuf::from(base).join("AnthropicClaude").join("claude.exe");
+                exe.is_file() && Command::new(exe).spawn().is_ok()
+            })
+        },
+        activate_claude_protocol,
+    )
+}
+
+fn open_claude_with(
+    focus: impl FnOnce() -> bool,
+    squirrel: impl FnOnce() -> bool,
+    protocol: impl FnOnce() -> bool,
+) -> bool {
+    focus() || squirrel() || protocol()
+}
+
+/// The MSIX manifest registers `claude`; let Windows resolve its current install.
+fn activate_claude_protocol() -> bool {
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        // A Tauri thread may already use MTA. Keep that apartment: the Shell can
+        // delegate activation, and we must not uninitialize someone else's COM.
+        if initialized.is_err() && initialized != RPC_E_CHANGED_MODE {
+            return false;
+        }
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+            lpVerb: w!("open"),
+            lpFile: w!("claude://"),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let opened = ShellExecuteExW(&mut info).is_ok();
+        if initialized.is_ok() {
+            CoUninitialize();
+        }
+        opened
     }
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else { return false };
-    let exe = PathBuf::from(base).join("AnthropicClaude").join("claude.exe");
-    exe.is_file() && Command::new(exe).spawn().is_ok()
+}
+
+// ── New Claude Code session (launch.rs) ───────────────────────────────────────
+
+/// Windows Terminal's `wt.exe`, when it is installed: on %PATH%, or as the
+/// app execution alias the Store package puts in WindowsApps (a reparse point,
+/// so it is looked at without being followed).
+pub fn windows_terminal() -> Option<PathBuf> {
+    find_on_path("wt").or_else(|| {
+        let alias = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("wt.exe");
+        std::fs::symlink_metadata(&alias).is_ok().then_some(alias)
+    })
+}
+
+/// "Choose a folder…": the system's folder picker (IFileOpenDialog with
+/// FOS_PICKFOLDERS), over the island, `start` open in it. Runs on a thread of
+/// its own, in a single-threaded apartment as the Shell's dialogs want.
+pub fn pick_folder(app: &AppHandle, start: Option<&str>, title: &str) -> Option<String> {
+    use ::windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use ::windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM,
+        FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+
+    let owner = app
+        .get_webview_window(crate::island::WINDOW_LABEL)
+        .and_then(|w| hwnd_of(&w))
+        .map(|h| h.0 as isize);
+    let start = start.map(HSTRING::from);
+    let title = HSTRING::from(title);
+    std::thread::spawn(move || unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if initialized.is_err() && initialized != RPC_E_CHANGED_MODE {
+            return None;
+        }
+        let picked = (|| -> Option<String> {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let options = dialog.GetOptions().ok()?;
+            dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+            let _ = dialog.SetTitle(&title);
+            if let Some(start) = &start {
+                if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(start, None) {
+                    let _ = dialog.SetFolder(&folder);
+                }
+            }
+            // Cancelled: an error, and nothing picked.
+            dialog.Show(owner.map(|raw| HWND(raw as *mut _))).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = name.to_string().ok();
+            CoTaskMemFree(Some(name.0 as *const _));
+            path
+        })();
+        if initialized.is_ok() {
+            CoUninitialize();
+        }
+        picked
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+#[cfg(test)]
+mod claude_launch_tests {
+    use super::open_claude_with;
+    use std::cell::RefCell;
+
+    #[test]
+    fn tries_launchers_in_order_and_stops_after_success() {
+        for (focus, squirrel, protocol, expected, calls) in [
+            (true, true, true, true, vec!["focus"]),
+            (false, true, true, true, vec!["focus", "squirrel"]),
+            (false, false, true, true, vec!["focus", "squirrel", "protocol"]),
+            (false, false, false, false, vec!["focus", "squirrel", "protocol"]),
+        ] {
+            let seen = RefCell::new(Vec::new());
+            let result = open_claude_with(
+                || {
+                    seen.borrow_mut().push("focus");
+                    focus
+                },
+                || {
+                    seen.borrow_mut().push("squirrel");
+                    squirrel
+                },
+                || {
+                    seen.borrow_mut().push("protocol");
+                    protocol
+                },
+            );
+            assert_eq!(result, expected);
+            assert_eq!(seen.into_inner(), calls);
+        }
+    }
 }
 
 // ── Global shortcuts ──────────────────────────────────────────────────────────
@@ -549,3 +783,17 @@ pub fn set_layer_overlay(_win: &WebviewWindow, _on: bool) {}
 pub fn layer_display(_island: &WebviewWindow, _mochi: &WebviewWindow) -> Option<(f64, f64)> {
     None
 }
+
+// ── Flow dictation's pill ─────────────────────────────────────────────────────
+// On Windows the pill is placed with set_position and a cursor poll decides
+// click-through (flow/pill.rs), like the island.
+
+pub fn prepare_pill_window(win: &WebviewWindow, _mode: super::DesktopMode) -> bool {
+    make_non_activating(win);
+    let _ = win.set_ignore_cursor_events(true);
+    true
+}
+
+pub fn set_pill_edge(_win: &WebviewWindow, _edge: &str) {}
+
+pub fn set_pill_input(_win: &WebviewWindow, _rects: Vec<(f64, f64, f64, f64)>) {}
