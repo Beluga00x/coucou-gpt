@@ -56,6 +56,8 @@ From the checkout's `windows/` directory with Rust/MSVC and Node installed:
 export PATH=/c/Users/osand/.cargo/bin:$PATH
 npm ci
 node scripts/prepare-codex.mjs
+# Tauri's resource check needs the release hook even for a fresh debug/test build.
+cargo build --release --locked -p coucou-hook
 cargo test --workspace --locked
 npm test
 npm run test:chatgpt-ui

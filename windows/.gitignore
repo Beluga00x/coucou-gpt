@@ -3,6 +3,8 @@ node_modules/
 src-tauri/resources/codex/
 .codex-test-*/
 .codex-turn-test-*/
+# a link named node_modules (a worktree sharing its packages) is no folder: ignored too
+node_modules
 dist/
 target/
 release/
